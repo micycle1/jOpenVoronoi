@@ -21,14 +21,11 @@ import org.rogach.jopenvoronoi.vertex.Vertex;
  * Fills a closed 2D shape with a single continuous spiral polyline.
  *
  * <p>
- * The spiral starts at the widest interior point of the shape (the center of
- * its largest inscribed circle), winds outward in evenly spaced laps, and ends
- * exactly on the shape's outline. Neighboring laps are never further apart
- * than the configured {@linkplain #setStepOver(double) step-over}, so the
- * spiral visually "fills" the shape — dense hatching for a small step-over,
- * airy rings for a large one. Concave shapes, lobes and spikes are all
- * followed; each connected region of the shape's medial axis yields one
- * spiral.
+ * Each component starts at the midpoint of a longest path through its
+ * discretized medial tree. This balances the travel to the most distant
+ * tips and limits the number of laps needed for a given maximum step-over.
+ * The spiral ends on the boundary. Supply the permitted region for the
+ * tool centre, including any required allowance for the cutter radius.
  *
  * <h2>Typical usage</h2>
  *
@@ -45,7 +42,7 @@ import org.rogach.jopenvoronoi.vertex.Vertex;
  *
  * // 2. reduce it to the interior medial axis (required!)
  * vd.filter(new PolygonInteriorFilter(true));
- * vd.filter(new MedialAxisFilter());
+ * vd.filter(new MedialAxisFilter(0.0)); // keep all branches for boundary coverage
  *
  * // 3. spiral
  * SpiralToolPath spiral = new SpiralToolPath(vd.getDiagram());
@@ -63,9 +60,8 @@ import org.rogach.jopenvoronoi.vertex.Vertex;
  * <ul>
  * <li>{@link #setStepOver(double)} — lap spacing; the dominant visual
  * control.</li>
- * <li>{@link #setSmoothing(double)} — how much of the step-over budget is
- * spent rounding off corners (default {@code 0.5}); {@code 0} yields the raw
- * angular spiral.</li>
+ * <li>{@link #setSmoothing(double)} — corner rounding from {@code 0} (raw)
+ * to {@code 1} (full), default {@code 0.5}.</li>
  * <li>{@link #setSamplingLength(double)} — geometric fidelity of the
  * underlying medial-axis discretization; rarely needs changing.</li>
  * <li>{@link #setStoreLaps(boolean)} / {@link #setStoreWavefronts(boolean)} —
@@ -75,15 +71,13 @@ import org.rogach.jopenvoronoi.vertex.Vertex;
  *
  * <h2>Algorithm</h2>
  *
- * Implements the linearized medial-axis spiral of Held &amp; de Lorenzo
- * (EuroCG 2017) / Held &amp; Spielberger (CAD 2009), following the Spielberger
- * thesis: the medial axis is discretized adaptively (both along the axis and
- * by the spacing of clearance-line endpoints on the boundary, which keeps
- * concave regions faithful), an impulse propagated from the root defines
- * wavefronts, laps are interpolated between wavefronts and chained into one
- * spiral, and the raw path is finally faired inside a tolerance band whose
- * width is taken out of the step-over budget — so the smoothed path still
- * respects the configured step-over and never leaves the shape.
+ * Uses the linearized construction of Held &amp; de Lorenzo (EuroCG 2017,
+ * sections 3–5). A first impulse over the medial tree and its clearance
+ * lines defines wavefronts. The first and last laps use distance along
+ * those wavefronts to set the phase of each corner. A second impulse over
+ * the tree between these two laps generates the intervening turns.
+ * Optional cubic spline smoothing uses the correspondence between adjacent
+ * turns to constrain the spacing of the output polylines.
  *
  * <p>
  * Intended for simple pockets (tree-like medial axis). Islands / cyclic
@@ -97,19 +91,13 @@ public class SpiralToolPath {
 	private static final int MAX_REFINE_DEPTH = 8;
 	/** Maximum number of uniform seed intervals per MA edge. */
 	private static final int MAX_SEED_SEGMENTS = 512;
-	/** Fraction of the local clearance that smoothing is allowed to consume. */
-	private static final double CLEARANCE_SAFETY = 0.9;
-	/** Upper bound on densified point count fed to the smoothing relaxation. */
-	private static final int MAX_SMOOTHING_POINTS = 500_000;
-	private static final int SMOOTHING_ITERATIONS = 200;
-	private static final double SMOOTHING_RELAX = 0.5;
 
 	private final HalfEdgeDiagram g;
 	private final List<Edge> maEdges = new ArrayList<>();
 
 	private double maxStepOver = 0.05;
 	private double smoothing = 0.5;
-	private double samplingLength = 0.0; // 0 = auto (effective step-over)
+	private double samplingLength = 0.0; // 0 = auto (step-over)
 	private int samplesPerCurveEdge = 10;
 	private int maxLaps = 2000;
 
@@ -169,33 +157,26 @@ public class SpiralToolPath {
 	 * @param stepOver lap spacing, {@code > 0}
 	 */
 	public void setStepOver(double stepOver) {
-		if (stepOver <= 0) {
+		if (!Double.isFinite(stepOver) || stepOver <= 0) {
 			throw new IllegalArgumentException("stepOver must be > 0");
 		}
 		this.maxStepOver = stepOver;
 	}
 
 	/**
-	 * Fraction of the step-over budget spent on rounding off corners, in
-	 * {@code [0, 0.8]}. Default {@code 0.5}.
+	 * Strength of the cubic spline approximation, from {@code 0} (return the
+	 * raw spiral) to {@code 1} (maximum rounding). Default {@code 0.5}.
 	 * <p>
-	 * The raw spiral is a polyline with visible kinks wherever the medial axis
-	 * branches. Smoothing generates the spiral with a tighter effective step-over
-	 * of {@code (1 - smoothing) * stepOver} and then fairs it, letting every point
-	 * drift up to {@code smoothing * stepOver / 2} from its raw position (never
-	 * across the shape's outline). The combined result still respects
-	 * {@link #setStepOver(double)} everywhere.
-	 * <p>
-	 * Higher values look calmer but produce more laps ({@code 0.5} doubles the lap
-	 * count relative to {@code 0}). {@code 0} disables smoothing entirely, which
-	 * can be attractive when the faceted look is wanted — the raw spiral is also
-	 * always available from {@link #getRawToolPathComponents()}.
+	 * Smoothing only affects the finished polyline. It leaves the raw spiral,
+	 * lap count and wavefronts unchanged. The rounding is reduced locally to
+	 * preserve step-over and tapered near the boundary. The endpoints are fixed.
+	 * If a safe approximation cannot be found the raw path is returned.
 	 *
-	 * @param smoothing smoothing fraction in {@code [0, 0.8]}
+	 * @param smoothing smoothing strength in {@code [0, 1]}
 	 */
 	public void setSmoothing(double smoothing) {
-		if (smoothing < 0 || smoothing > 0.8) {
-			throw new IllegalArgumentException("smoothing must be in [0, 0.8]");
+		if (!Double.isFinite(smoothing) || smoothing < 0 || smoothing > 1) {
+			throw new IllegalArgumentException("smoothing must be in [0, 1]");
 		}
 		this.smoothing = smoothing;
 	}
@@ -206,7 +187,7 @@ public class SpiralToolPath {
 	 * between their contact points on the shape's outline exceeds this value. The
 	 * second criterion is what keeps the spiral faithful inside concave features.
 	 * <p>
-	 * By default ({@code 0}) the sampling length tracks the effective step-over,
+	 * By default ({@code 0}) the sampling length tracks the step-over,
 	 * which is almost always right: fidelity automatically increases with spiral
 	 * density. Set it explicitly only to trade accuracy for speed (larger values)
 	 * or to sharpen very fine boundary detail (smaller values, at a roughly linear
@@ -216,7 +197,7 @@ public class SpiralToolPath {
 	 *                       automatic
 	 */
 	public void setSamplingLength(double samplingLength) {
-		if (samplingLength < 0) {
+		if (!Double.isFinite(samplingLength) || samplingLength < 0) {
 			throw new IllegalArgumentException("samplingLength must be >= 0");
 		}
 		this.samplingLength = samplingLength;
@@ -273,7 +254,7 @@ public class SpiralToolPath {
 	 * Returns the finished spiral, one polyline per connected medial-axis
 	 * component of the shape.
 	 * <p>
-	 * Each polyline starts at the widest interior point, winds outward and ends on
+	 * Each polyline starts at the balanced tree root, winds outward and ends on
 	 * the shape's outline; consecutive points are close together, so it can be
 	 * drawn directly as a line strip. If smoothing is enabled (default) this is
 	 * the faired path; the angular raw path is available from
@@ -301,8 +282,8 @@ public class SpiralToolPath {
 
 	/**
 	 * Returns the individual laps of the raw spiral for each component. A lap is
-	 * one full outward turn; lap {@code 0} is the innermost and the last lap runs
-	 * along the shape's outline. The nesting is
+	 * one full outward turn. Successive laps share their endpoint on a root
+	 * clearance line, and the last lap ends on the outline. The nesting is
 	 * {@code component -> lap -> polyline points}.
 	 * <p>
 	 * Only retained when {@link #setStoreLaps(boolean)} was enabled before
@@ -338,6 +319,7 @@ public class SpiralToolPath {
 	 *
 	 * @throws IllegalArgumentException if the configured step-over would require
 	 *                                  more than {@link #setMaxLaps(int)} laps
+	 *                                  or a component contains a cycle
 	 */
 	public void run() {
 		toolPathComponents.clear();
@@ -345,8 +327,7 @@ public class SpiralToolPath {
 		lapComponents.clear();
 		wavefrontComponents.clear();
 
-		double effectiveStepOver = maxStepOver * (1.0 - smoothing);
-		double lambda = Math.max((samplingLength > 0) ? samplingLength : effectiveStepOver, 1e-6);
+		double lambda = Math.max((samplingLength > 0) ? samplingLength : maxStepOver, 1e-6);
 
 		List<List<Edge>> components = findMedialAxisComponents();
 		for (List<Edge> component : components) {
@@ -354,97 +335,58 @@ public class SpiralToolPath {
 				continue;
 			}
 
+			// Reject impossibly small step-overs before adaptive sampling.
+			// Even a perfectly balanced tree spans at least half any chord.
+			for (Edge edge : component) {
+				if (distance(edge.source.position, edge.target.position) > 2 * maxStepOver * maxLaps) {
+					throw new IllegalArgumentException("Requested step-over requires more than " + maxLaps + " laps");
+				}
+			}
+
 			Set<Edge> componentCanonicalSet = identitySet();
 			componentCanonicalSet.addAll(component);
 
-			DiscreteTree discreteTree = buildDiscreteTree(component, componentCanonicalSet, lambda);
-			if (discreteTree == null || discreteTree.root == null) {
-				continue;
+			DiscreteNode root = buildDiscreteTree(component, componentCanonicalSet, lambda);
+			sortChildrenByEmbedding(root);
+			List<DiscreteEdge> edges = depthFirstEdges(root);
+			propagate(edges);
+
+			double count = Math.max(1, Math.ceil(root.height / maxStepOver));
+			if (count > maxLaps) {
+				throw new IllegalArgumentException("Requested step-over creates too many laps: " + count + " (height=" + root.height
+						+ ", maxStepOver=" + maxStepOver + ")");
 			}
-
-			sortChildrenByEmbedding(discreteTree.root);
-			computeHeightsAndStartTimes(discreteTree.root);
-			buildAncestorTable(discreteTree.root);
-
-			List<DiscreteNode> leafOrder = new ArrayList<>();
-			collectLeaves(discreteTree.root, leafOrder);
-			if (leafOrder.isEmpty()) {
-				continue;
-			}
-
-			List<Branch> branches = buildBranches(leafOrder, discreteTree.root);
-
-			int m = Math.max(1, (int) Math.ceil(discreteTree.root.height / effectiveStepOver));
-			if (m > maxLaps) {
-				throw new IllegalArgumentException("Requested step-over creates too many laps: " + m + " (height=" + discreteTree.root.height
-						+ ", effectiveStepOver=" + effectiveStepOver + ")");
-			}
-			double dt = 1.0 / m;
-
+			int m = (int) count;
 			if (storeWavefronts) {
-				List<List<TreePosition>> wavefronts = new ArrayList<>();
+				List<List<Point>> fronts = new ArrayList<>();
 				for (int i = 0; i <= m; i++) {
-					wavefronts.add(evaluateWavefront(branches, i * dt));
+					fronts.add(wavefront(edges, i / (double) m));
 				}
-				wavefrontComponents.add(toPointChains(wavefronts));
+				wavefrontComponents.add(fronts);
 			}
 
-			List<List<TreePosition>> laps = buildLaps(branches, m, dt);
-
-			if (storeLaps) {
-				lapComponents.add(toPointChains(laps));
-			}
-
-			List<TreePosition> connected = connectLaps(laps);
-			rawToolPathComponents.add(toPoints(connected));
-			if (smoothing > 0) {
-				toolPathComponents.add(smoothPath(connected));
-			} else {
-				toolPathComponents.add(toPoints(connected));
-			}
+			List<TreePosition> boundary = new ArrayList<>();
+			List<TreePosition> connected = buildSpiral(edges, m, boundary);
+			List<Point> raw = toPoints(connected);
+			rawToolPathComponents.add(raw);
+			toolPathComponents.add(smoothing > 0 ? new SpiralSpline(connected, maxStepOver, smoothing).fit(boundary, this::hasCrossings)
+					: new ArrayList<>(raw));
 		}
-	}
-
-	// -------------------------------------------------------------------------
-	// Build rooted original MA tree
-	// -------------------------------------------------------------------------
-
-	private Vertex selectRootVertex(List<Edge> component) {
-		Vertex best = null;
-		double bestClr = -1;
-
-		Set<Vertex> seen = identitySet();
-		for (Edge e : component) {
-			if (seen.add(e.source) && e.source.dist() > bestClr) {
-				bestClr = e.source.dist();
-				best = e.source;
-			}
-			if (seen.add(e.target) && e.target.dist() > bestClr) {
-				bestClr = e.target.dist();
-				best = e.target;
-			}
-		}
-		return best;
 	}
 
 	// -------------------------------------------------------------------------
 	// Build discrete tree
 	// -------------------------------------------------------------------------
 
-	private DiscreteTree buildDiscreteTree(List<Edge> component, Set<Edge> componentCanonicalSet, double lambda) {
-		Vertex rootVertex = selectRootVertex(component);
-		if (rootVertex == null) {
-			return null;
-		}
-
-		DiscreteTree tree = new DiscreteTree();
-		tree.root = createVertexNode(rootVertex, componentCanonicalSet, tree);
+	private DiscreteNode buildDiscreteTree(List<Edge> component, Set<Edge> componentCanonicalSet, double lambda) {
+		Vertex rootVertex = component.get(0).source;
+		DiscreteNode root = createVertexNode(rootVertex, componentCanonicalSet);
 
 		Set<Vertex> visited = identitySet();
 		visited.add(rootVertex);
 
 		Deque<VertexFrame> stack = new ArrayDeque<>();
-		stack.push(new VertexFrame(rootVertex, tree.root));
+		stack.push(new VertexFrame(rootVertex, root));
 
 		while (!stack.isEmpty()) {
 			VertexFrame frame = stack.pop();
@@ -469,24 +411,28 @@ public class SpiralToolPath {
 
 				DiscreteNode prev = discreteParent;
 				for (double u : interiorSampleParams(oriented, lambda)) {
-					DiscreteNode sampleNode = createSampleNode(oriented, u, tree);
-					prev = connectOrMerge(prev, sampleNode, tree);
+					DiscreteNode sampleNode = createSampleNode(oriented, u);
+					prev = connectOrMerge(prev, sampleNode, oriented);
 				}
 
-				DiscreteNode childVertexNode = createVertexNode(neighbor, componentCanonicalSet, tree);
+				DiscreteNode childVertexNode = createVertexNode(neighbor, componentCanonicalSet);
 				// connectOrMerge may merge childVertexNode into prev (coincident
 				// vertices, e.g. multi-way junctions built from zero-length edges);
 				// the surviving node must carry the traversal or the subtree behind
 				// the junction ends up disconnected from the root.
-				prev = connectOrMerge(prev, childVertexNode, tree);
+				prev = connectOrMerge(prev, childVertexNode, oriented);
 
 				visited.add(neighbor);
 				stack.push(new VertexFrame(neighbor, prev));
 			}
 		}
 
-		attachClearanceLeaves(tree);
-		return tree;
+		if (visited.size() != component.size() + 1) {
+			throw new IllegalArgumentException("Spiral requires a tree. Pockets with islands must be bridged first.");
+		}
+		root = balance(root);
+		attachClearanceLeaves(root);
+		return root;
 	}
 
 	// -------------------------------------------------------------------------
@@ -580,7 +526,7 @@ public class SpiralToolPath {
 		}
 	}
 
-	private DiscreteNode createVertexNode(Vertex v, Set<Edge> componentCanonicalSet, DiscreteTree tree) {
+	private DiscreteNode createVertexNode(Vertex v, Set<Edge> componentCanonicalSet) {
 		DiscreteNode n = new DiscreteNode();
 		n.point = v.position;
 		n.clearance = v.dist();
@@ -593,11 +539,10 @@ public class SpiralToolPath {
 			addTouchPoints(n.touchPoints, oe.micTouchPoints(0.0));
 		}
 
-		tree.maNodes.add(n);
 		return n;
 	}
 
-	private DiscreteNode createSampleNode(Edge e, double u, DiscreteTree tree) {
+	private DiscreteNode createSampleNode(Edge e, double u) {
 		Entry<Point, Double> sample = e.micSample(u);
 
 		DiscreteNode n = new DiscreteNode();
@@ -605,57 +550,104 @@ public class SpiralToolPath {
 		n.clearance = sample.getValue();
 		addTouchPoints(n.touchPoints, e.micTouchPoints(u));
 
-		tree.maNodes.add(n);
 		return n;
 	}
 
-	private DiscreteNode connectOrMerge(DiscreteNode parent, DiscreteNode child, DiscreteTree tree) {
+	private DiscreteNode connectOrMerge(DiscreteNode parent, DiscreteNode child, Edge generator) {
 		double len = distance(parent.point, child.point);
 
 		if (len <= EPS) {
 			addTouchPoints(parent.touchPoints, child.touchPoints.toArray(new Point[0]));
-			// child is always the most recently created node
-			int last = tree.maNodes.size() - 1;
-			if (last >= 0 && tree.maNodes.get(last) == child) {
-				tree.maNodes.remove(last);
-			} else {
-				tree.maNodes.remove(child);
-			}
 			return parent;
 		}
-
-		DiscreteEdge de = new DiscreteEdge();
-		de.parent = parent;
-		de.child = child;
-		de.length = len;
-
-		child.parent = parent;
-		child.parentEdge = de;
-		parent.children.add(de);
-
+		link(parent, child, generator);
 		return child;
 	}
 
-	private void attachClearanceLeaves(DiscreteTree tree) {
-		for (DiscreteNode center : tree.maNodes) {
+	// The tree centre is halfway along a weighted diameter. Two farthest-point
+	// sweeps suffice. Include the terminal clearance even on a pruned axis.
+	private DiscreteNode balance(DiscreteNode root) {
+		DiscreteNode end = farthest(root);
+		reroot(end);
+		DiscreteNode other = farthest(end);
+		double remaining = (other.distanceFromRoot + end.clearance + other.clearance) / 2 - other.clearance;
+		while (other.parent != null && remaining >= other.parentEdge.length - EPS) {
+			remaining -= other.parentEdge.length;
+			other = other.parent;
+		}
+		if (remaining <= EPS || other.parent == null) {
+			reroot(other);
+			return other;
+		}
+
+		// Split a chord, projecting the new centre onto both generating sites
+		// so that the root has its own clearance lines, including the lap seam.
+		DiscreteEdge chord = other.parentEdge;
+		DiscreteNode parent = other.parent;
+		DiscreteNode center = new DiscreteNode();
+		center.point = interpolate(other.point, parent.point, remaining / chord.length);
+		Point a = chord.generator.face.getSite().apexPoint(center.point);
+		Point b = chord.generator.twin.face.getSite().apexPoint(center.point);
+		addTouchPoints(center.touchPoints, new Point[] { a, b });
+		center.clearance = Math.min(distance(center.point, a), distance(center.point, b));
+		parent.children.remove(chord);
+		reroot(parent);
+		link(center, parent, chord.generator);
+		link(center, other, chord.generator);
+		return center;
+	}
+
+	private DiscreteNode farthest(DiscreteNode root) {
+		root.distanceFromRoot = 0;
+		DiscreteNode best = root;
+		for (DiscreteEdge e : depthFirstEdges(root)) {
+			e.child.distanceFromRoot = e.parent.distanceFromRoot + e.length;
+			if (e.child.distanceFromRoot + e.child.clearance > best.distanceFromRoot + best.clearance) {
+				best = e.child;
+			}
+		}
+		return best;
+	}
+
+	private void reroot(DiscreteNode node) {
+		DiscreteEdge edge = node.parentEdge;
+		node.parent = null;
+		node.parentEdge = null;
+		while (edge != null) {
+			DiscreteNode parent = edge.parent;
+			DiscreteEdge next = parent.parentEdge;
+			parent.children.remove(edge);
+			link(node, parent, edge.generator);
+			node = parent;
+			edge = next;
+		}
+	}
+
+	private void link(DiscreteNode parent, DiscreteNode child, Edge generator) {
+		DiscreteEdge edge = new DiscreteEdge();
+		edge.parent = parent;
+		edge.child = child;
+		edge.generator = generator;
+		edge.length = distance(parent.point, child.point);
+		edge.to = edge.length;
+		child.parent = parent;
+		child.parentEdge = edge;
+		parent.children.add(edge);
+	}
+
+	private void attachClearanceLeaves(DiscreteNode root) {
+		List<DiscreteNode> nodes = new ArrayList<>();
+		nodes.add(root);
+		for (DiscreteEdge e : depthFirstEdges(root)) {
+			nodes.add(e.child);
+		}
+		for (DiscreteNode center : nodes) {
 			for (Point tp : center.touchPoints) {
-				if (tp == null || distance(center.point, tp) <= EPS) {
-					continue;
+				if (distance(center.point, tp) > EPS) {
+					DiscreteNode leaf = new DiscreteNode();
+					leaf.point = tp;
+					link(center, leaf, null);
 				}
-
-				DiscreteNode leaf = new DiscreteNode();
-				leaf.point = tp;
-				leaf.clearance = 0.0;
-				leaf.boundaryLeaf = true;
-
-				DiscreteEdge edge = new DiscreteEdge();
-				edge.parent = center;
-				edge.child = leaf;
-				edge.length = distance(center.point, leaf.point);
-
-				leaf.parent = center;
-				leaf.parentEdge = edge;
-				center.children.add(edge);
 			}
 		}
 	}
@@ -689,473 +681,262 @@ public class SpiralToolPath {
 				stack.push(e.child);
 			}
 		}
+
+		// Put a root clearance line first. It is traversed at both ends
+		// of every lap. Cutting the order on an MA branch would split a subtree.
+		for (int i = 0; i < root.children.size(); i++) {
+			if (root.children.get(i).generator == null) {
+				Collections.rotate(root.children, -i);
+				return;
+			}
+		}
+		throw new IllegalStateException("Medial tree has no root clearance line");
 	}
 
-	private void computeHeightsAndStartTimes(DiscreteNode root) {
-		List<DiscreteNode> order = new ArrayList<>();
+	private List<DiscreteEdge> depthFirstEdges(DiscreteNode root) {
+		List<DiscreteEdge> order = new ArrayList<>();
 		Deque<DiscreteNode> stack = new ArrayDeque<>();
 		stack.push(root);
-
-		while (!stack.isEmpty()) {
-			DiscreteNode n = stack.pop();
-			order.add(n);
-			for (DiscreteEdge e : n.children) {
-				stack.push(e.child);
-			}
-		}
-
-		// postorder: heights
-		for (int i = order.size() - 1; i >= 0; i--) {
-			DiscreteNode node = order.get(i);
-
-			if (node.children.isEmpty()) {
-				node.height = node.boundaryLeaf ? 0.0 : node.clearance;
-				node.bestLeaf = node;
-				node.bestChild = null;
-				continue;
-			}
-
-			double best = -Double.MAX_VALUE;
-			DiscreteEdge bestEdge = null;
-			DiscreteNode bestLeaf = null;
-
-			for (DiscreteEdge e : node.children) {
-				double h = e.length + e.child.height;
-				if (h > best) {
-					best = h;
-					bestEdge = e;
-					bestLeaf = e.child.bestLeaf;
-				}
-			}
-
-			node.height = best;
-			node.bestChild = bestEdge;
-			node.bestLeaf = bestLeaf;
-		}
-
-		// preorder: start times
-		root.startTime = 0.0;
-		for (DiscreteNode parent : order) {
-			for (DiscreteEdge e : parent.children) {
-				double L = e.length;
-				double hq = e.child.height;
-				e.child.startTime = (parent.startTime * hq + L) / (hq + L);
-			}
-		}
-	}
-
-	/**
-	 * Assigns every node its depth and binary-lifting ancestor table
-	 * ({@code up[k]} is the {@code 2^k}-th ancestor). This lets
-	 * {@link #pointOnBranchAtTime} locate the active edge of any root-leaf path in
-	 * O(log depth) without materializing per-branch edge arrays.
-	 */
-	private void buildAncestorTable(DiscreteNode root) {
-		Deque<DiscreteNode> stack = new ArrayDeque<>();
-		root.depth = 0;
-		root.up = null;
-		stack.push(root);
-
 		while (!stack.isEmpty()) {
 			DiscreteNode node = stack.pop();
-			for (DiscreteEdge e : node.children) {
-				DiscreteNode c = e.child;
-				int d = node.depth + 1;
-				c.depth = d;
-				DiscreteNode[] up = new DiscreteNode[32 - Integer.numberOfLeadingZeros(d)]; // floor(log2(d)) + 1
-				up[0] = node;
-				for (int k = 1; k < up.length; k++) {
-					up[k] = up[k - 1].up[k - 1];
-				}
-				c.up = up;
-				stack.push(c);
-			}
-		}
-	}
-
-	private void collectLeaves(DiscreteNode root, List<DiscreteNode> out) {
-		Deque<DiscreteNode> stack = new ArrayDeque<>();
-		stack.push(root);
-
-		while (!stack.isEmpty()) {
-			DiscreteNode node = stack.pop();
-			if (node.children.isEmpty()) {
-				out.add(node);
-				continue;
+			if (node.parentEdge != null) {
+				order.add(node.parentEdge);
 			}
 			for (int i = node.children.size() - 1; i >= 0; i--) {
 				stack.push(node.children.get(i).child);
 			}
 		}
-	}
-
-	// -------------------------------------------------------------------------
-	// Branches / wavefronts / laps
-	// -------------------------------------------------------------------------
-
-	private List<List<TreePosition>> buildLaps(List<Branch> branches, int m, double dt) {
-		List<List<TreePosition>> out = new ArrayList<>(m + 1);
-
-		// First lap R0 from w(t0), w(t1)
-		List<TreePosition> firstLap = buildEndpointLap(branches, 0.0, dt);
-
-		// Last lap Rm from w(t_{m-1}), w(tm), then clipped as in section 3.11
-		List<TreePosition> rawLastLap = buildEndpointLap(branches, 1.0 - dt, 1.0);
-		List<TreePosition> lastLap = adjustLastLap(firstLap, rawLastLap, m, dt);
-
-		out.add(firstLap);
-
-		// Direct branch-indexed lookup instead of HashMap<Branch, TreePosition>
-		TreePosition[] lastByBranch = new TreePosition[branches.size()];
-		for (TreePosition p : lastLap) {
-			lastByBranch[p.branch.index] = p;
-		}
-
-		List<TreePosition> currentLap = firstLap;
-
-		// Build R1 ... R_{m-1}
-		for (int i = 0; i <= m - 2; i++) {
-			List<TreePosition> nextLap = new ArrayList<>(currentLap.size());
-			int remaining = m - i;
-
-			for (TreePosition pi : currentLap) {
-				// Longest descendant branch starting at pi
-				Branch longest = longestDescendantBranch(pi);
-
-				// Corresponding point on the last lap
-				TreePosition pm = (longest != null) ? lastByBranch[longest.index] : null;
-				if (pm == null) {
-					pm = lastByBranch[pi.branch.index];
-				}
-				if (pm == null) {
-					pm = pi;
-				}
-
-				// ν_i(pi) = (h(pi) - h(pm)) / (m - i)
-				double nu = Math.max(0.0, (pi.height - pm.height) / remaining);
-
-				// Move outwards along the longest branch by ν_i(pi)
-				TreePosition q = advanceAlongLongestBranch(pi, nu);
-
-				// Then evaluate the same branch as pi at time t_q
-				nextLap.add(pointOnBranchAtTime(pi.branch, q.time));
-			}
-
-			out.add(nextLap);
-			currentLap = nextLap;
-		}
-
-		out.add(lastLap);
-		return out;
-	}
-
-	private List<Branch> buildBranches(List<DiscreteNode> leafOrder, DiscreteNode root) {
-		List<Branch> out = new ArrayList<>(leafOrder.size());
-
-		for (int i = 0; i < leafOrder.size(); i++) {
-			DiscreteNode leaf = leafOrder.get(i);
-
-			Branch b = new Branch();
-			b.index = i;
-			b.root = root;
-			b.leaf = leaf;
-
-			leaf.branch = b;
-			out.add(b);
-		}
-
-		return out;
-	}
-
-	private List<TreePosition> buildEndpointLap(List<Branch> branches, double t0, double t1) {
-		List<TreePosition> wf = evaluateWavefront(branches, t1);
-		int n = wf.size();
-
-		double[] cum = new double[n];
-		for (int i = 1; i < n; i++) {
-			cum[i] = cum[i - 1] + distance(wf.get(i - 1).point, wf.get(i).point);
-		}
-
-		double perimeter = 0.0;
-		if (n > 1) {
-			perimeter = cum[n - 1] + distance(wf.get(n - 1).point, wf.get(0).point);
-		}
-
-		double span = t1 - t0;
-		List<TreePosition> lap = new ArrayList<>(n);
-
-		if (perimeter <= EPS) {
-			for (Branch branch : branches) {
-				lap.add(pointOnBranchAtTime(branch, t0));
-			}
-			return lap;
-		}
-
-		for (int i = 0; i < n; i++) {
-			double tau = t0 + span * (cum[i] / perimeter);
-			lap.add(pointOnBranchAtTime(branches.get(i), tau));
-		}
-		return lap;
-	}
-
-	private List<TreePosition> adjustLastLap(List<TreePosition> firstLap, List<TreePosition> lastLap, int m, double dt) {
-		List<TreePosition> out = new ArrayList<>(lastLap.size());
-
-		for (int i = 0; i < lastLap.size(); i++) {
-			TreePosition p = firstLap.get(i);
-			TreePosition q = lastLap.get(i);
-			double maxTime = p.time + (m - 1) * dt;
-			out.add(q.time > maxTime + EPS ? pointOnBranchAtTime(q.branch, maxTime) : q);
-		}
-
-		return out;
-	}
-
-	private List<TreePosition> evaluateWavefront(List<Branch> branches, double time) {
-		List<TreePosition> wf = new ArrayList<>(branches.size());
-		for (Branch b : branches) {
-			wf.add(pointOnBranchAtTime(b, time));
-		}
-		return wf;
-	}
-
-	private Branch longestDescendantBranch(TreePosition p) {
-		DiscreteNode bestLeaf = (p.node != null) ? p.node.bestLeaf : (p.edge != null) ? p.edge.child.bestLeaf : null;
-
-		Branch b = (bestLeaf != null) ? bestLeaf.branch : null;
-		return (b != null) ? b : p.branch;
-	}
-
-	private TreePosition advanceAlongLongestBranch(TreePosition start, double dist) {
-		dist = Math.max(0.0, dist);
-		Branch longest = longestDescendantBranch(start);
-
-		if (start.node != null) {
-			if (dist <= EPS) {
-				return positionAtNode(longest, start.node);
-			}
-
-			DiscreteNode current = start.node;
-			while (true) {
-				DiscreteEdge next = current.bestChild;
-				if (next == null) {
-					return positionAtNode(longest, current);
-				}
-				if (dist <= next.length + EPS) {
-					return positionOnEdge(longest, next, Math.min(next.length, dist),
-							current.startTime + (next.child.startTime - current.startTime) * (Math.min(next.length, dist) / next.length));
-				}
-				dist -= next.length;
-				current = next.child;
-			}
-		}
-
-		DiscreteEdge e = start.edge;
-		double remain = e.length - start.offset;
-
-		if (dist <= remain + EPS) {
-			double offset = Math.min(e.length, start.offset + dist);
-			double alpha = (e.length <= EPS) ? 1.0 : offset / e.length;
-			double time = e.parent.startTime + alpha * (e.child.startTime - e.parent.startTime);
-			return positionOnEdge(longest, e, offset, time);
-		}
-
-		dist -= remain;
-		DiscreteNode current = e.child;
-
-		while (true) {
-			DiscreteEdge next = current.bestChild;
-			if (next == null) {
-				return positionAtNode(longest, current);
-			}
-			if (dist <= next.length + EPS) {
-				double offset = Math.min(next.length, dist);
-				double alpha = (next.length <= EPS) ? 1.0 : offset / next.length;
-				double time = next.parent.startTime + alpha * (next.child.startTime - next.parent.startTime);
-				return positionOnEdge(longest, next, offset, time);
-			}
-			dist -= next.length;
-			current = next.child;
-		}
-	}
-
-	private TreePosition pointOnBranchAtTime(Branch branch, double time) {
-		time = clamp(time, 0.0, 1.0);
-
-		DiscreteNode leaf = branch.leaf;
-		if (leaf.up == null) { // single-node component: leaf is the root
-			return positionAtNode(branch, leaf);
-		}
-
-		if (time <= branch.root.startTime + EPS) {
-			return positionAtNode(branch, branch.root);
-		}
-		if (time >= leaf.startTime - EPS) {
-			return positionAtNode(branch, leaf);
-		}
-
-		// Start times increase strictly from root to leaf, so the nodes whose
-		// start time exceeds `time` form a suffix of the path. Binary-lift to the
-		// topmost such node; its parent edge is the active edge at `time`.
-		DiscreteNode cur = leaf;
-		for (int k = cur.up.length - 1; k >= 0; k--) {
-			if (k < cur.up.length) {
-				DiscreteNode anc = cur.up[k];
-				if (anc.startTime > time + EPS) {
-					cur = anc;
-				}
-			}
-		}
-
-		DiscreteEdge e = cur.parentEdge;
-		double t0 = e.parent.startTime;
-		double t1 = e.child.startTime;
-		double alpha = (t1 - t0 <= EPS) ? 1.0 : clamp((time - t0) / (t1 - t0), 0.0, 1.0);
-
-		return positionOnEdge(branch, e, alpha * e.length, time);
-	}
-
-	private TreePosition positionAtNode(Branch branch, DiscreteNode node) {
-		TreePosition p = new TreePosition();
-		p.branch = branch;
-		p.node = node;
-		p.point = node.point;
-		p.time = node.startTime;
-		p.height = node.height;
-		return p;
-	}
-
-	private TreePosition positionOnEdge(Branch branch, DiscreteEdge edge, double offset, double time) {
-		offset = clamp(offset, 0.0, edge.length);
-
-		TreePosition p = new TreePosition();
-		p.branch = branch;
-		p.edge = edge;
-		p.offset = offset;
-		p.point = interpolate(edge.parent.point, edge.child.point, edge.length <= EPS ? 0.0 : offset / edge.length);
-		p.time = time;
-		p.height = edge.child.height + (edge.length - offset);
-		return p;
-	}
-
-	// -------------------------------------------------------------------------
-	// Smoothing (thesis chapter 9: tolerance-band fairing of the raw path)
-	// -------------------------------------------------------------------------
-
-	/**
-	 * Conservative lower bound on the distance from a tree position to the pocket
-	 * boundary, from the 1-Lipschitz property of the clearance function.
-	 */
-	private double clearanceBound(TreePosition p) {
-		if (p.node != null) {
-			return Math.max(0.0, p.node.clearance);
-		}
-		DiscreteEdge e = p.edge;
-		double fromParent = e.parent.clearance - p.offset;
-		double fromChild = e.child.clearance - (e.length - p.offset);
-		return Math.max(0.0, Math.max(fromParent, fromChild));
+		return order;
 	}
 
 	/**
-	 * Fairs the connected raw spiral with an iterative, constrained Laplacian
-	 * relaxation. Every point may deviate from its raw position by at most
-	 * {@code smoothing * stepOver / 2}, further capped by the local clearance so
-	 * the smoothed path stays strictly inside the pocket; points on the boundary
-	 * lap (clearance zero) therefore stay pinned.
+	 * Propagate an impulse over the active part [from, to] of each edge.
+	 * Initially this is the whole tree. For the second propagation the ends
+	 * are clipped to the first and last spiral laps (EuroCG 2017, section 5).
 	 */
-	private List<Point> smoothPath(List<TreePosition> path) {
-		int n = path.size();
-		double tol = 0.5 * smoothing * maxStepOver;
-		if (n < 3 || tol <= EPS) {
-			return toPoints(path);
+	private void propagate(List<DiscreteEdge> edges) {
+		for (DiscreteEdge e : edges) {
+			e.parent.height = 0;
+		}
+		for (int i = edges.size() - 1; i >= 0; i--) {
+			DiscreteEdge e = edges.get(i);
+			e.parent.height = Math.max(e.parent.height, e.to - e.from + e.child.height);
+		}
+		for (DiscreteEdge e : edges) {
+			double length = e.to - e.from;
+			double height = e.child.height;
+			e.child.time = height == 0 ? 1 : (length + e.parent.time * height) / (length + height);
+		}
+	}
+
+	private List<Point> wavefront(List<DiscreteEdge> edges, double time) {
+		List<Point> points = new ArrayList<>();
+		for (DiscreteEdge e : edges) {
+			if (e.active(time)) {
+				appendPoint(points, e.at(time).point);
+			}
+		}
+		appendPoint(points, points.get(0));
+		return points;
+	}
+
+	/**
+	 * Assign each corner its fractional distance around a closed wavefront.
+	 * A single active edge represents every leaf below it. In reverse DFS
+	 * order the first child supplies the earliest candidate on each trunk.
+	 */
+	private void assignPhases(List<DiscreteEdge> edges, double time, boolean first) {
+		Point seam = edges.get(0).at(time).point;
+		Point previous = seam;
+		double length = 0;
+		for (DiscreteEdge e : edges) {
+			if (e.active(time)) {
+				Point corner = e.at(time).point;
+				length += distance(previous, corner);
+				previous = corner;
+			}
+			e.phase = length;
+		}
+		length += distance(previous, seam);
+		for (int i = edges.size() - 1; i >= 0; i--) {
+			DiscreteEdge e = edges.get(i);
+			if (e.child.time < time) {
+				e.phase = e.child.children.get(0).phase;
+			} else {
+				e.phase = length > EPS ? e.phase / length : 0;
+			}
+			if (first) {
+				e.firstPhase = e.phase;
+			}
+		}
+	}
+
+	private List<TreePosition> buildSpiral(List<DiscreteEdge> edges, int m, List<TreePosition> boundary) {
+		DiscreteEdge seam = edges.get(0);
+		assignPhases(edges, 1.0 / m, true);
+		assignPhases(edges, 1, false);
+
+		// Stop at the first candidate on a shared edge. All its descendants
+		// start from the same corner. Limit the time to the outer candidate
+		// to (m - 1)/m, so each of the m - 1 intervening steps fits the budget.
+		for (DiscreteEdge e : edges) {
+			DiscreteEdge parent = e.parent.parentEdge;
+			if (parent != null && parent.firstReached) {
+				e.firstPhase = parent.firstPhase;
+			}
+			double firstTime = e.firstPhase / m;
+			double lastTime = (m - 1 + Math.min(e.firstPhase, e.phase)) / m;
+			boolean pastLast = parent != null && parent.lastReached;
+			e.firstReached = firstTime <= e.child.time;
+			e.lastReached = pastLast || lastTime <= e.child.time;
+			double firstOffset = e.offset(firstTime);
+			e.to = pastLast ? 0 : e.offset(lastTime);
+			e.from = firstOffset;
 		}
 
-		// Densification spacing: enough points to round corners within `tol`,
-		// bounded so pathological inputs cannot explode.
-		double totalLen = 0;
-		for (int i = 1; i < n; i++) {
-			totalLen += distance(path.get(i - 1).point, path.get(i).point);
+		// Emit each corner once, in embedding order, even when thousands of
+		// clearance lines share part of the same branch.
+		List<List<TreePosition>> laps = new ArrayList<>(m);
+		for (int i = 0; i < m; i++) {
+			List<TreePosition> lap = new ArrayList<>();
+			TreePosition start = seam.position(seam.length * i / m);
+			start.inner = i == 0 ? start : laps.get(i - 1).get(0);
+			lap.add(start);
+			laps.add(lap);
 		}
-		double h = Math.max(0.5 * tol, totalLen / MAX_SMOOTHING_POINTS);
-
-		int w = n;
-		for (int i = 0; i + 1 < n; i++) {
-			double d = distance(path.get(i).point, path.get(i + 1).point);
-			w += Math.max(0, (int) Math.ceil(d / h) - 1);
+		TreePosition endPoint = seam.position(seam.length);
+		endPoint.inner = laps.get(m - 1).get(0);
+		// Treat the boundary as a stationary outer turn. Its two copies
+		// of the seam point correspond to opposite ends of the last lap.
+		boundary.add(endPoint);
+		if (m > 1) {
+			propagate(edges);
 		}
+		for (int j = 1; j < edges.size(); j++) {
+			DiscreteEdge e = edges.get(j);
+			if (m == 1) {
+				if (e.to > 0 && e.lastReached) {
+					addCorner(laps, 0, e.position(e.to));
+				}
+			} else if (e.to > e.from) {
+				int start = (int) Math.ceil(e.parent.time * (m - 1));
+				int end = (int) Math.ceil(e.child.time * (m - 1));
+				for (int i = start; i < end; i++) {
+					addCorner(laps, i, e.at(i / (double) (m - 1)));
+				}
+				if (e.lastReached) {
+					addCorner(laps, m - 1, e.position(e.to));
+				}
+			}
+			if (smoothing > 0 && e.child.children.isEmpty()) {
+				TreePosition contact = e.position(e.length);
+				contact.inner = last(laps.get(m - 1));
+				boundary.add(contact);
+			}
+		}
+		for (int i = 0; i < m; i++) {
+			laps.get(i).add(i + 1 < m ? laps.get(i + 1).get(0) : endPoint);
+		}
+		TreePosition close = seam.position(seam.length);
+		close.inner = endPoint;
+		boundary.add(close);
+		if (storeLaps) {
+			lapComponents.add(toPointChains(laps));
+		}
+		return connectLaps(laps);
+	}
 
-		// Densified working set: current position, fixed anchor, deviation cap.
-		double[] x = new double[w];
-		double[] y = new double[w];
-		double[] ax = new double[w];
-		double[] ay = new double[w];
-		double[] cap = new double[w];
+	// In DFS order the previous turn has already reached this branch.
+	// At a fork several successive corners can share the same inner corner.
+	private static void addCorner(List<List<TreePosition>> laps, int i, TreePosition corner) {
+		corner.inner = i == 0 ? laps.get(0).get(0) : last(laps.get(i - 1));
+		laps.get(i).add(corner);
+	}
 
-		int idx = 0;
-		for (int i = 0; i < n; i++) {
-			TreePosition p = path.get(i);
-			double clr = clearanceBound(p);
-			x[idx] = p.point.x;
-			y[idx] = p.point.y;
-			ax[idx] = p.point.x;
-			ay[idx] = p.point.y;
-			cap[idx] = Math.min(tol, CLEARANCE_SAFETY * clr);
-			idx++;
+	private static TreePosition last(List<TreePosition> lap) {
+		return lap.get(lap.size() - 1);
+	}
 
-			if (i + 1 < n) {
-				TreePosition q = path.get(i + 1);
-				double clrQ = clearanceBound(q);
-				double d = distance(p.point, q.point);
-				int k = (int) Math.ceil(d / h) - 1;
-				for (int j = 1; j <= k; j++) {
-					double s = j / (double) (k + 1);
-					double px = p.point.x + s * (q.point.x - p.point.x);
-					double py = p.point.y + s * (q.point.y - p.point.y);
-					// Lipschitz bound interpolated from both segment endpoints.
-					double clrX = Math.max(0.0, Math.max(clr - s * d, clrQ - (1 - s) * d));
-					x[idx] = px;
-					y[idx] = py;
-					ax[idx] = px;
-					ay[idx] = py;
-					cap[idx] = Math.min(tol, CLEARANCE_SAFETY * clrX);
-					idx++;
+	// A distance budget alone cannot prevent two close turns from crossing.
+	// Check segments (including against the input line sites), using bounding
+	// boxes over contiguous subchains to skip distant parts of the spiral.
+	private boolean hasCrossings(List<Point> points) {
+		SegmentRange index = new SegmentRange(points, 0, points.size() - 1);
+		for (int i = 0; i + 1 < points.size(); i++) {
+			if (index.intersects(points, points.get(i), points.get(i + 1), i + 2, points.size() - 1)) {
+				return true;
+			}
+		}
+		Point end = points.get(points.size() - 1);
+		for (Edge e : g.edges) {
+			if (e.type == EdgeType.LINESITE && e.insertedDirection) {
+				Point a = e.source.position;
+				Point b = e.target.position;
+				// Only the final segment may touch the site it finishes on.
+				int limit = points.size() - 1;
+				if (distance(end, e.face.getSite().apexPoint(end)) <= EPS) {
+					limit--;
+				}
+				if (index.intersects(points, a, b, 0, limit)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private static final class SegmentRange {
+		final int start, end;
+		final SegmentRange left, right;
+		double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY;
+		double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY;
+
+		SegmentRange(List<Point> points, int start, int end) {
+			this.start = start;
+			this.end = end;
+			if (end - start > 8) {
+				int mid = (start + end) / 2;
+				left = new SegmentRange(points, start, mid);
+				right = new SegmentRange(points, mid, end);
+				minX = Math.min(left.minX, right.minX);
+				minY = Math.min(left.minY, right.minY);
+				maxX = Math.max(left.maxX, right.maxX);
+				maxY = Math.max(left.maxY, right.maxY);
+			} else {
+				left = right = null;
+				for (int i = start; i <= end; i++) {
+					Point p = points.get(i);
+					minX = Math.min(minX, p.x);
+					minY = Math.min(minY, p.y);
+					maxX = Math.max(maxX, p.x);
+					maxY = Math.max(maxY, p.y);
 				}
 			}
 		}
 
-		double convergence = 1e-3 * h;
-		for (int it = 0; it < SMOOTHING_ITERATIONS; it++) {
-			double maxMove = 0;
-			for (int i = 1; i < w - 1; i++) {
-				double nx = x[i] + SMOOTHING_RELAX * (0.5 * (x[i - 1] + x[i + 1]) - x[i]);
-				double ny = y[i] + SMOOTHING_RELAX * (0.5 * (y[i - 1] + y[i + 1]) - y[i]);
-
-				double dx = nx - ax[i];
-				double dy = ny - ay[i];
-				double dd2 = dx * dx + dy * dy;
-				if (dd2 > cap[i] * cap[i]) {
-					double s = cap[i] / Math.sqrt(dd2);
-					nx = ax[i] + dx * s;
-					ny = ay[i] + dy * s;
-				}
-
-				double move = Math.abs(nx - x[i]) + Math.abs(ny - y[i]);
-				if (move > maxMove) {
-					maxMove = move;
-				}
-				x[i] = nx;
-				y[i] = ny;
+		boolean intersects(List<Point> points, Point a, Point b, int from, int to) {
+			if (end <= from || start >= to || Math.min(a.x, b.x) > maxX || Math.max(a.x, b.x) < minX
+					|| Math.min(a.y, b.y) > maxY || Math.max(a.y, b.y) < minY) {
+				return false;
 			}
-			if (maxMove < convergence) {
-				break;
+			if (left != null) {
+				return left.intersects(points, a, b, from, to) || right.intersects(points, a, b, from, to);
 			}
+			for (int i = Math.max(start, from); i < Math.min(end, to); i++) {
+				Point c = points.get(i);
+				Point d = points.get(i + 1);
+				if (Math.max(c.x, d.x) >= Math.min(a.x, b.x) && Math.min(c.x, d.x) <= Math.max(a.x, b.x)
+						&& Math.max(c.y, d.y) >= Math.min(a.y, b.y) && Math.min(c.y, d.y) <= Math.max(a.y, b.y)
+						&& side(a, b, c) * side(a, b, d) <= 0 && side(c, d, a) * side(c, d, b) <= 0) {
+					return true;
+				}
+			}
+			return false;
 		}
 
-		List<Point> out = new ArrayList<>(w);
-		for (int i = 0; i < w; i++) {
-			appendPoint(out, new Point(x[i], y[i]));
+		private static double side(Point a, Point b, Point p) {
+			return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
 		}
-		return out;
 	}
 
 	// -------------------------------------------------------------------------
@@ -1267,6 +1048,7 @@ public class SpiralToolPath {
 				if (out.isEmpty() || distance(out.get(out.size() - 1).point, p.point) > EPS) {
 					out.add(p);
 				}
+				p.index = out.size() - 1;
 			}
 		}
 		return out;
@@ -1328,10 +1110,6 @@ public class SpiralToolPath {
 		return new Point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
 	}
 
-	private static double clamp(double x, double lo, double hi) {
-		return Math.max(lo, Math.min(hi, x));
-	}
-
 	private static double angleOf(Point from, Point to) {
 		return FastMath.atan2(to.y - from.y, to.x - from.x);
 	}
@@ -1349,56 +1127,62 @@ public class SpiralToolPath {
 	// Internal data
 	// -------------------------------------------------------------------------
 
-	private static class DiscreteTree {
-		DiscreteNode root;
-		final List<DiscreteNode> maNodes = new ArrayList<>();
-	}
-
 	private static class DiscreteNode {
 		Point point;
 		double clearance;
-		boolean boundaryLeaf;
-
 		final List<Point> touchPoints = new ArrayList<>();
-
 		DiscreteNode parent;
 		DiscreteEdge parentEdge;
 		final List<DiscreteEdge> children = new ArrayList<>();
 
+		double distanceFromRoot;
 		double height;
-		double startTime;
-
-		DiscreteEdge bestChild;
-		DiscreteNode bestLeaf;
-
-		// binary-lifting ancestor table: up[k] is the 2^k-th ancestor
-		int depth;
-		DiscreteNode[] up;
-
-		Branch branch; // only used on leaves
+		double time;
 	}
 
 	private static class DiscreteEdge {
 		DiscreteNode parent;
 		DiscreteNode child;
+		Edge generator; // null for a clearance line
 		double length;
-		double sortKey; // scratch for sortChildrenByEmbedding
+		double sortKey;
+		double firstPhase;
+		double phase;
+		boolean firstReached;
+		boolean lastReached;
+		double from;
+		double to;
+
+		boolean active(double time) {
+			return time <= child.time && (time > parent.time || time == 0 && parent.parent == null);
+		}
+
+		double offset(double time) {
+			if (time <= parent.time) {
+				return from;
+			}
+			if (time >= child.time) {
+				return to;
+			}
+			return from + (to - from) * ((time - parent.time) / (child.time - parent.time));
+		}
+
+		TreePosition at(double time) {
+			return position(offset(time));
+		}
+
+		TreePosition position(double offset) {
+			TreePosition p = new TreePosition();
+			p.point = offset == 0 ? parent.point : offset == length ? child.point : interpolate(parent.point, child.point, offset / length);
+			p.clearance = Math.max(0, Math.max(parent.clearance - offset, child.clearance - (length - offset)));
+			return p;
+		}
 	}
 
-	private static class Branch {
-		int index;
-		DiscreteNode root;
-		DiscreteNode leaf;
-	}
-
-	private static class TreePosition {
-		Branch branch;
+	static final class TreePosition {
+		TreePosition inner; // matching corner one lap inward
+		int index; // position in the connected, deduplicated raw path
 		Point point;
-		double time;
-		double height;
-
-		DiscreteNode node;
-		DiscreteEdge edge;
-		double offset;
+		double clearance;
 	}
 }

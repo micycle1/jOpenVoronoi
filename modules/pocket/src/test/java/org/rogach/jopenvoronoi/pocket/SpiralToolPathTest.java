@@ -140,6 +140,226 @@ public class SpiralToolPathTest {
 	}
 
 	@Test
+	public void balancedRectangleHasContinuousLapsAndClosedWavefronts() {
+		List<Point> polygon = List.of(new Point(-0.7, -0.2), new Point(0.7, -0.2), new Point(0.7, 0.2), new Point(-0.7, 0.2));
+		SpiralToolPath sp = new SpiralToolPath(buildPolygonDiagram(polygon).getDiagram());
+		sp.setStoreLaps(true);
+		sp.setStoreWavefronts(true);
+		sp.setSamplingLength(0.23); // odd subdivision of the central edge requires a split
+		sp.setStepOver(0.08);
+		sp.setMaxLaps(10);
+		sp.run();
+
+		List<List<Point>> laps = sp.getLapComponents().get(0);
+		List<List<Point>> waves = sp.getWavefrontComponents().get(0);
+		// Each half of the diameter is a straight run plus a corner bisector.
+		Assertions.assertEquals((int) Math.ceil((0.5 + 0.2 * Math.sqrt(2)) / 0.08), laps.size());
+		Assertions.assertEquals(laps.size() + 1, waves.size());
+		Assertions.assertEquals(0, laps.get(0).get(0).norm(), 1e-10);
+		Assertions.assertEquals(1, waves.get(0).size());
+		for (List<Point> wave : waves) {
+			Assertions.assertEquals(wave.get(0), wave.get(wave.size() - 1));
+		}
+		for (Point p : waves.get(waves.size() - 1)) {
+			Assertions.assertEquals(0, distToBoundary(p, polygon), 1e-10);
+		}
+		assertContinuousLaps(sp, 0.08);
+		List<Point> path = sp.getToolPathComponents().get(0);
+		Assertions.assertEquals(0, distToBoundary(path.get(path.size() - 1), polygon), 1e-10);
+		assertSimple(path);
+
+		sp.setMaxLaps(9);
+		Assertions.assertThrows(IllegalArgumentException.class, sp::run);
+		sp.setStoreWavefronts(false);
+		sp.setSmoothing(0);
+		sp.setStepOver(1);
+		sp.run();
+		Assertions.assertTrue(sp.getWavefrontComponents().isEmpty());
+		Assertions.assertEquals(1, sp.getLapComponents().get(0).size());
+		Assertions.assertEquals(sp.getRawToolPathComponents(), sp.getToolPathComponents());
+		List<Point> single = sp.getToolPathComponents().get(0);
+		Assertions.assertEquals(0, distToBoundary(single.get(single.size() - 1), polygon), 1e-10);
+		assertSimple(single);
+	}
+
+	@Test
+	public void smoothingOnlyChangesTheFinishedPath() {
+		List<Point> polygon = starPolygon(5, 0.61, 0.29);
+		SpiralToolPath sp = new SpiralToolPath(buildPolygonDiagram(polygon).getDiagram());
+		sp.setStepOver(0.08);
+		sp.setStoreLaps(true);
+		sp.setStoreWavefronts(true);
+		sp.setSmoothing(0);
+		sp.run();
+		List<Point> raw = sp.getRawToolPathComponents().get(0);
+		List<List<Point>> laps = sp.getLapComponents().get(0);
+		List<List<Point>> fronts = sp.getWavefrontComponents().get(0);
+		sp.setMaxLaps(laps.size());
+
+		double previousLength = length(raw);
+		for (double strength : new double[] { 0.5, 0.9, 1 }) {
+			sp.setSmoothing(strength);
+			sp.run();
+			Assertions.assertEquals(raw, sp.getRawToolPathComponents().get(0));
+			Assertions.assertEquals(laps, sp.getLapComponents().get(0));
+			Assertions.assertEquals(fronts, sp.getWavefrontComponents().get(0));
+			List<Point> path = sp.getToolPathComponents().get(0);
+			Assertions.assertEquals(raw.get(0), path.get(0));
+			Assertions.assertEquals(raw.get(raw.size() - 1), path.get(path.size() - 1));
+			Assertions.assertTrue(length(path) < previousLength);
+			previousLength = length(path);
+		}
+		for (double value : new double[] { -0.01, Math.nextUp(1.0), Double.NaN, Double.POSITIVE_INFINITY }) {
+			Assertions.assertThrows(IllegalArgumentException.class, () -> sp.setSmoothing(value));
+		}
+	}
+
+	private static double length(List<Point> points) {
+		double length = 0;
+		for (int i = 1; i < points.size(); i++) {
+			length += points.get(i - 1).distance(points.get(i));
+		}
+		return length;
+	}
+
+	@Test
+	public void smoothedTurnsRespectStepOverEvenNearTheTips() {
+		List<Point> polygon = starPolygon(5, 0.61, 0.29);
+		SpiralToolPath sp = new SpiralToolPath(buildPolygonDiagram(polygon).getDiagram());
+		double step = 0.08;
+		sp.setStepOver(step);
+		sp.setSmoothing(1);
+		sp.setStoreLaps(true);
+		sp.run();
+
+		// Recover turns from the output alone by intersecting the spiral
+		// with the ray from the centre to the final boundary contact.
+		List<Point> path = sp.getToolPathComponents().get(0);
+		Point root = path.get(0);
+		Point ray = path.get(path.size() - 1).sub(root);
+		List<List<Point>> turns = new ArrayList<>();
+		List<Point> turn = new ArrayList<>();
+		turn.add(root);
+		for (int i = 1; i < path.size(); i++) {
+			Point a = path.get(i - 1);
+			Point b = path.get(i);
+			double from = ray.cross(a.sub(root));
+			double to = ray.cross(b.sub(root));
+			if (from < 0 && to >= 0 && ray.dot(b.sub(root)) > 0) {
+				Point seam = a.add(b.sub(a).mult(from / (from - to)));
+				turn.add(seam);
+				turns.add(turn);
+				turn = new ArrayList<>();
+				turn.add(seam);
+			}
+			turn.add(b);
+		}
+		Assertions.assertEquals(sp.getLapComponents().get(0).size(), turns.size());
+		for (int i = 1; i < turns.size(); i++) {
+			assertWithinStep(turns.get(i), turns.get(i - 1), step);
+			assertWithinStep(turns.get(i - 1), turns.get(i), step);
+		}
+		assertWithinStep(polygon, turns.get(turns.size() - 1), step);
+	}
+
+	@Test
+	public void narrowBranchesKeepTheirOrderUnderStrongSmoothing() {
+		List<Point> polygon = List.of(new Point(-0.65, -0.3), new Point(0.62, -0.29), new Point(0.74, 0.34),
+				new Point(0.34, -0.08), new Point(0.28, 0.59), new Point(0.09, 0.12), new Point(-0.04, 0.46),
+				new Point(-0.14, -0.01), new Point(-0.51, 0.55), new Point(-0.46, 0.02), new Point(-0.73, 0.22));
+		SpiralToolPath sp = new SpiralToolPath(buildPolygonDiagram(polygon).getDiagram());
+		sp.setStepOver(0.15);
+		sp.setSmoothing(1);
+		sp.setStoreLaps(true);
+		sp.run();
+
+		Assertions.assertEquals(1, sp.getToolPathComponents().size());
+		assertContinuousLaps(sp, 0.15);
+		List<Point> raw = sp.getRawToolPathComponents().get(0);
+		List<Point> smooth = sp.getToolPathComponents().get(0);
+		Assertions.assertEquals(raw.get(0), smooth.get(0));
+		Assertions.assertEquals(raw.get(raw.size() - 1), smooth.get(smooth.size() - 1));
+		Assertions.assertTrue(totalTurning(smooth) < totalTurning(raw));
+		for (List<Point> path : List.of(raw, smooth)) {
+			assertSimple(path);
+			for (int i = 1; i < path.size(); i++) {
+				Point a = path.get(i - 1);
+				Point b = path.get(i);
+				Assertions.assertTrue(insideOrOnBoundary(b, polygon, 1e-9));
+				if (i == path.size() - 1) {
+					b = b.add(a.sub(b).mult(1e-6)); // allow the final contact
+				}
+				for (int j = 0; j < polygon.size(); j++) {
+					Point c = polygon.get(j);
+					Point d = polygon.get((j + 1) % polygon.size());
+					Assertions.assertFalse(Line2D.linesIntersect(a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y));
+				}
+			}
+		}
+	}
+
+	private static void assertContinuousLaps(SpiralToolPath sp, double step) {
+		List<List<Point>> laps = sp.getLapComponents().get(0);
+		List<Point> joined = new ArrayList<>(laps.get(0));
+		for (int i = 1; i < laps.size(); i++) {
+			List<Point> current = laps.get(i);
+			Assertions.assertEquals(joined.get(joined.size() - 1), current.get(0));
+			joined.addAll(current.subList(1, current.size()));
+			assertWithinStep(current, laps.get(i - 1), step);
+			assertWithinStep(laps.get(i - 1), current, step);
+		}
+		Assertions.assertEquals(sp.getRawToolPathComponents().get(0), joined);
+	}
+
+	private static void assertWithinStep(List<Point> source, List<Point> target, double step) {
+		for (Point p : source) {
+			double best = Double.POSITIVE_INFINITY;
+			for (int i = 1; i < target.size(); i++) {
+				best = Math.min(best, distToSegment(p, target.get(i - 1), target.get(i)));
+			}
+			Assertions.assertTrue(best <= step + 1e-9, "lap spacing exceeded at " + p + " by " + (best - step));
+		}
+	}
+
+	private static void assertSimple(List<Point> path) {
+		for (int i = 1; i < path.size(); i++) {
+			Point a = path.get(i - 1);
+			Point b = path.get(i);
+			for (int j = i + 2; j < path.size(); j++) {
+				Point c = path.get(j - 1);
+				Point d = path.get(j);
+				// Line2D's orientation test can round inconsistently on nearly
+				// collinear segments, so reject disjoint bounding boxes first.
+				if (Math.max(a.x, b.x) < Math.min(c.x, d.x) || Math.min(a.x, b.x) > Math.max(c.x, d.x)
+						|| Math.max(a.y, b.y) < Math.min(c.y, d.y) || Math.min(a.y, b.y) > Math.max(c.y, d.y)) {
+					continue;
+				}
+				if (Line2D.linesIntersect(a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y)) {
+					Assertions.fail("segments " + i + " and " + j + " intersect");
+				}
+			}
+		}
+	}
+
+	@Test
+	public void cyclicAxisIsRejectedInsteadOfCuttingAcrossAnIsland() {
+		VoronoiDiagram vd = new VoronoiDiagram();
+		List<Vertex> outer = vd.insertPointSites(List.of(new Point(-0.65, -0.52), new Point(0.6, -0.52),
+				new Point(0.6, 0.61), new Point(-0.65, 0.61)));
+		List<Vertex> hole = vd.insertPointSites(List.of(new Point(0.10, 0.15), new Point(0.36, 0.12),
+				new Point(0.31, -0.1), new Point(0.05, -0.13)));
+		for (List<Vertex> ring : List.of(outer, hole)) {
+			for (int i = 0; i < ring.size(); i++) {
+				vd.insertLineSite(ring.get(i), ring.get((i + 1) % ring.size()));
+			}
+		}
+		vd.filter(new PolygonInteriorFilter(true));
+		vd.filter(new MedialAxisFilter(0));
+		SpiralToolPath sp = new SpiralToolPath(vd.getDiagram());
+		Assertions.assertThrows(IllegalArgumentException.class, sp::run);
+	}
+
+	@Test
 	public void unfilteredDiagramIsRejected() {
 		List<Point> polygon = starPolygon(5, 0.6, 0.3);
 
