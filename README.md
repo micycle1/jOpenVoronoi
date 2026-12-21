@@ -1,3 +1,5 @@
+## Now archived -- see [openvoronoi4j](https://github.com/micycle1/openvoronoi4j) instead!
+
 [![](https://jitpack.io/v/micycle1/jOpenVoronoi.svg)](https://jitpack.io/#micycle1/jOpenVoronoi)
 
 # JOpenVoronoi+
